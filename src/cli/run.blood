@@ -1,0 +1,121 @@
+namespace wrapped.cli
+
+priv fn append(mut events: Vec<wrapped.UsageEvent>, mut scans: Vec<wrapped.ScanSummary>, move result: wrapped.ScanResult) {
+    let wrapped.ScanResult { events: batch, summary } = move result
+    scans.push(move summary)
+    events.append_move(move batch)
+}
+
+priv fn summary(opts: Options) -> wrapped.analytics.Summary
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let pi = root(opts, "pi")
+    let omp = root(opts, "omp")
+    if overlap(pi, omp) { fail Invalid { reason: "Pi and Oh My Pi roots overlap. Select separate session directories to avoid counting the same turn twice." } }
+    let events: Vec<wrapped.UsageEvent> = []
+    let scans: Vec<wrapped.ScanSummary> = []
+    append(mut events, mut scans, wrapped.adapters.claude.scan(root(opts, "claude")))
+    append(mut events, mut scans, wrapped.adapters.codex.scan(root(opts, "codex")))
+    append(mut events, mut scans, wrapped.adapters.opencode.scan(root(opts, "opencode")))
+    append(mut events, mut scans, wrapped.adapters.pi.scan(pi))
+    append(mut events, mut scans, wrapped.adapters.omp.scan(omp))
+    append(mut events, mut scans, wrapped.adapters.cursor_grok.scan_roots(editor_roots(opts)))
+    append(mut events, mut scans, wrapped.adapters.gemini.scan(root(opts, "gemini")))
+    wrapped.analytics.summarize(events, scans, opts.year)
+}
+
+priv fn choose() -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) { return "" }
+    let claude = std.sys.which("claude", .BinaryOnly).is_some()
+    let codex = std.sys.which("codex", .BinaryOnly).is_some()
+    if !claude && !codex { return "" }
+    std.sys.Stdio.eprintln("\nOptional: send only aggregate usage counts to a CLI for AI narration. Its provider may receive those counts and use account credits. No prompts, code, paths or session IDs are included.")
+    if claude { std.sys.Stdio.eprintln("  [1] Connect Claude CLI") }
+    if codex { std.sys.Stdio.eprintln("  [2] Connect Codex CLI") }
+    std.sys.Stdio.eprintln("  [3] Skip (stats only; default). Choose 1, 2 or 3:")
+    let input = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in_max(mut input, 128) ?? 0
+    if n == 0 { return "" }
+    let value = (input.to_str() ?? "").trim()
+    if claude && value == "1" { return "claude" }
+    if codex && value == "2" { return "codex" }
+    ""
+}
+
+priv fn validate_output(path: str, force: bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let info = try std.sys.Fs.lstat(path)
+    if info is .Err(e) {
+        if e.kind is .NotFound { return }
+        fail e.clone()
+    }
+    if info is .Ok(s) {
+        if !(s.kind is .File) { fail Invalid { reason: "Output must be a regular file, not a directory or symlink." } }
+        if !force { fail Invalid { reason: "An output already exists. Use --force to replace it or choose a new filename." } }
+    }
+}
+
+priv fn write_private(path: str, data: str, force: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !force {
+        let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+        defer std.sys.Fs.close(move f)?
+        std.sys.Fs.write_all(f, data)?
+        return
+    }
+    let temp = std.sys.AtomicFile.create(path, 384)?
+    let result = try temp.write_all(data)
+    if result is .Err(e) {
+        std.sys.AtomicFile.abort(move temp)
+        fail e.clone()
+    }
+    std.sys.AtomicFile.commit(move temp)?
+}
+
+priv fn open_report(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let resolved = try std.sys.Fs.resolve(path)
+    let .Ok(absolute) = resolved else { return false }
+    if !std.path.is_abs(absolute) { return false }
+    let launcher = if std.os.target_os() == 1 { "open" } else { "xdg-open" }
+    let cmd = std.sys.argv_command([move launcher, absolute.clone()])
+    cmd.timeout_ns = 10000000000
+    let result = try { std.sys.Process.run(cmd)?; true } catch { std.sys.Nonzero { .. } => false, std.sys.IoError { .. } => false }
+    result
+}
+
+pub fn run(args: [str], year: i32) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let opts = parse(args, year)?
+    if opts.help {
+        std.sys.Stdio.write_out(usage())?
+        return 0
+    }
+    if opts.version {
+        std.sys.Stdio.write_out("agent-wrapped 0.1.0 (Blood 0.0.26)\n")?
+        return 0
+    }
+    protect_outputs(opts)?
+    validate_output(opts.out, opts.force)?
+    if !opts.json_file.is_empty() { validate_output(opts.json_file, opts.force)? }
+    let data = summary(opts)?
+    for scan in data.scan_summary {
+        std.sys.Stdio.eprintln("${scan.harness}: ${scan.files_scanned} files · ${scan.events_parsed} metered events · ${scan.skipped_lines} skipped")
+    }
+    if data.turns == 0 {
+        std.sys.Stdio.eprintln("No metered turns found for ${opts.year}. Try another --year or set --path NAME=DIR.")
+    } else if !opts.no_llm {
+        let picked = choose()
+        if !picked.is_empty() {
+            let story = wrapped.llm.enrich(picked, data)
+            if story is .Some(s) { data.story = move s }
+            else { std.sys.Stdio.eprintln("Narration was unavailable or invalid. Using your local stats-only story.") }
+        }
+    }
+    let json = std.json.encode(data)
+    let html = wrapped.render.html(json)
+    write_private(opts.out, html, opts.force)?
+    if opts.json {
+        if opts.json_file.is_empty() { std.sys.Stdio.write_out(json)?; std.sys.Stdio.write_out("\n")? }
+        else { write_private(opts.json_file, json, opts.force)? }
+    }
+    std.sys.Stdio.eprintln("Report saved. Open ${opts.out} and choose Share card to download a PNG.")
+    if opts.open && !open_report(opts.out) { std.sys.Stdio.eprintln("Could not open a browser. The HTML file was saved and can be opened manually.") }
+    0
+}

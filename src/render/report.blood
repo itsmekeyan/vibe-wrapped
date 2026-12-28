@@ -1,0 +1,8 @@
+namespace wrapped.render
+
+/// Encode JSON as inert script data, including strings containing HTML end tags.
+pub fn html(summary_json: str) -> str {
+    let data = summary_json.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+    let safe = data.replace(" ", "\\u2028").replace(" ", "\\u2029")
+    template().replace("__WRAPPED_SUMMARY_JSON__", safe)
+}

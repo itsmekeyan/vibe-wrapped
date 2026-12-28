@@ -1,0 +1,23 @@
+namespace wrapped.adapters.ledger
+
+test "line stream rejects truncation and trailing junk but recovers at next newline" {
+    provide { std.sys.MemFs } {
+        let rows = "  \n{\"type\":\"one\"} trailing\n{\r\n{\"type\":\"two\"}"
+        std.sys.write_text("/records", rows)?
+        let seen: Vec<u64> = []
+        let invalid = visit("/records") { row, line_no =>
+            if wrapped.common.text(row, "type") == "two" { seen.push(line_no) }
+            true
+        }
+        assert invalid == 2
+        assert seen.len() == 1
+        assert seen[0] == 4
+    }
+}
+
+test "reject nonnumeric or out-of-range usage measurements rather than guessing" {
+    assert counts(std.json.Cursor.new(r#"{"i":-2}"#), fresh: "i", generated: "o", read: "r", write: "w").is_none()
+    assert counts(std.json.Cursor.new(r#"{"i":"10"}"#), fresh: "i", generated: "o", read: "r", write: "w").is_none()
+    assert counts(std.json.Cursor.new(r#"{"i":18446744073709551615}"#), fresh: "i", generated: "o", read: "r", write: "w").is_none()
+    assert counts(std.json.Cursor.new(r#"{"some_other_field":4}"#), fresh: "i", generated: "o", read: "r", write: "w").is_none()
+}

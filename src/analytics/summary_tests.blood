@@ -1,0 +1,73 @@
+namespace wrapped.analytics
+
+priv fn sample(when: str, session: str, harness: str, model: str, in_tok: u64, out_tok: u64, hit: u64, write: u64) -> wrapped.UsageEvent {
+    let stamp = std.time.parse_rfc3339(when) ?? std.time.Timestamp { ns: 0 }
+    wrapped.UsageEvent { timestamp: stamp.ns / 1000000000, session_id: session.clone(), project_id: "/private/synthetic/project", harness: harness.clone(), model: model.clone(), input_tokens: in_tok, output_tokens: out_tok, cache_read_tokens: hit, cache_write_tokens: write }
+}
+
+test "disjoint buckets, signed savings, private sessions and partial-price coverage" {
+    let events = [
+        sample("2026-01-02T23:00:00Z", "/private/session/a", "Codex", "gpt-5-codex", 2000,100,1000,0),
+        sample("2026-01-02T23:03:00Z", "/private/session/a", "Codex", "gpt-5-codex", 2000,100,1000,0),
+        sample("2026-01-03T06:00:00Z", "/private/session/a", "Pi", "custom", 15,5,0,0),
+        sample("2025-12-31T23:59:59Z", "/private/session/a", "Pi", "custom", 90,9,0,0)
+    ]
+    let s = summarize(events, [], 2026)
+    assert s.sessions == 2 && s.turns == 3 && s.active_days == 2 && s.longest_streak == 2
+    assert s.tokens.input == 4015 && s.tokens.output == 205 && s.tokens.total == 6220
+    assert s.tokens.cache_read == 2000 && s.tokens.cache_write == 0
+    assert s.tokens.cache_hit_rate > 33.24 && s.tokens.cache_hit_rate < 33.26
+    assert s.priced_tokens == 6200 && s.unpriced_tokens == 20
+    assert (s.estimated_cost_usd ?? 0.0) > 0.007249 && (s.estimated_cost_usd ?? 0.0) < 0.007251
+    assert (s.estimated_cache_savings_usd ?? 0.0) > 0.002249 && (s.estimated_cache_savings_usd ?? 0.0) < 0.002251
+    assert s.models[1].estimated_cost_usd.is_none()
+    assert s.heaviest_sessions[0].duration_seconds == 180 && s.heaviest_sessions[0].turns == 2
+    assert s.heatmap[4][23] == 2 && s.heatmap[5][6] == 1 && s.peak_hour == 23
+    assert s.night_owl_score > 66.6 && s.early_bird_score > 33.3
+    assert s.months[0] == 6220 && s.months[1] == 0
+    assert s.busiest_day.date == "2026-01-02" && s.busiest_day.tokens == 6200
+    assert s.harnesses[0].name == "Codex" && s.harnesses[0].share > 99.6
+    assert !std.json.encode(s).contains("/private")
+}
+
+test "leap day and year ends computed independently of event order" {
+    let es = [
+        sample("2024-03-01T00:00:00Z", "a", "Pi", "gpt-4.1", 1,0,0,0),
+        sample("2024-02-28T00:00:00Z", "a", "Pi", "gpt-4.1", 1,0,0,0),
+        sample("2024-02-29T12:00:00Z", "a", "Pi", "gpt-4.1", 1,0,0,0),
+        sample("2024-12-31T23:59:59Z", "a", "Pi", "gpt-4.1", 1,0,0,0),
+        sample("2025-01-01T00:00:00Z", "a", "Pi", "gpt-4.1", 1,0,0,0)
+    ]
+    let s = summarize(es, [], 2024)
+    assert s.turns == 4 && s.longest_streak == 3
+    assert s.months[1] == 2 && s.months[2] == 1 && s.months[11] == 1
+    assert s.busiest_day.date == "2024-02-28"
+    assert s.heatmap[3][12] == 1
+}
+
+test "no data is not a zero-dollar invoice; zero data arrays are still renderable" {
+    let s = summarize([], [], 2026)
+    assert s.turns == 0 && s.sessions == 0 && s.longest_streak == 0
+    assert s.months.len() == 12 && s.heatmap.len() == 7 && s.heatmap[6].len() == 24
+    assert s.estimated_cost_usd.is_none() && s.estimated_cache_savings_usd.is_none()
+    assert s.cache_grade == "N/A" && s.busiest_day.date == ""
+    let clone = std.json.decode<Summary>(std.json.encode(s))?
+    assert clone.story.fun_roasts.len() == 3 && clone.story.next_year_tips.len() == 3
+}
+
+test "top five only; equal tokens use repeatable ordering and opaque IDs" {
+    let es: Vec<wrapped.UsageEvent> = []
+    for i in 0u64..7 { es.push(sample("2026-01-01T00:00:00Z", "raw-id-$i", "Pi", "unknown", i,42,0,0)) }
+    let s = summarize(es, [], 2026)
+    assert s.sessions == 7 && s.heaviest_sessions.len() == 5 && s.heaviest_sessions[0].tokens == 48
+    assert !std.json.encode(s).contains("raw-id")
+    assert s.estimated_cost_usd.is_none() && s.spend_driver.contains("no price available")
+}
+
+test "a cache write premium can exceed the savings from hits" {
+    let es = [sample("2026-01-01T08:00:00Z", "a", "Claude", "claude-sonnet-4-6", 0,0,0,1000000)]
+    let s = summarize(es, [], 2026)
+    assert s.estimated_cache_savings_usd == .Some(-0.75)
+    assert s.estimated_cost_usd == .Some(3.75)
+    assert s.tokens.cache_hit_rate == 0.0
+}

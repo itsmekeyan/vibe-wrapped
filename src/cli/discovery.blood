@@ -1,0 +1,67 @@
+namespace wrapped.cli
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn under(base: str, suffix: str) -> str {
+    if base.is_empty() { return "" }
+    std.path.join(base, suffix)
+}
+
+priv fn specific(opts: Options, name: str) -> Option<str> needs { std.sys.Env } {
+    if opts.paths.get_cloned(name) is .Some(p) { return .Some(move p) }
+    if !opts.root.is_empty() { return .None }
+    let key = "AGENT_WRAPPED_${std.text.upper(name)}_PATH"
+    let val = env(key)
+    if val.is_empty() { .None } else { .Some(move val) }
+}
+
+pub fn root(opts: Options, name: str) -> str needs { std.sys.Env } {
+    if specific(opts, name) is .Some(p) { return move p }
+    if !opts.root.is_empty() { return std.path.join(opts.root, name) }
+    let home = std.sys.home_dir() ?? ""
+    if name == "claude" { return under(std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? under(home, ".claude"), "projects") }
+    if name == "codex" { return under(std.sys.Env.var("CODEX_HOME") ?? under(home, ".codex"), "sessions") }
+    if name == "pi" { return under(std.sys.Env.var("PI_CODING_AGENT_DIR") ?? under(home, ".pi/agent"), "sessions") }
+    if name == "omp" { return under(std.sys.Env.var("OMP_CODING_AGENT_DIR") ?? under(home, ".omp/agent"), "sessions") }
+    if name == "opencode" { return under(std.sys.Env.var("XDG_DATA_HOME") ?? under(home, ".local/share"), "opencode") }
+    if name == "gemini" { return under(home, ".gemini/tmp") }
+    ""
+}
+
+pub fn editor_roots(opts: Options) -> Vec<str> needs { std.sys.Env } {
+    let paths: Vec<str> = []
+    let grouped = specific(opts, "cursor_grok")
+    let cursor = specific(opts, "cursor")
+    let grok = specific(opts, "grok")
+    if grouped is .Some(p) { paths.push(p.clone()) }
+    if cursor is .Some(p) { paths.push(p.clone()) }
+    if grok is .Some(p) { paths.push(p.clone()) }
+    if !opts.root.is_empty() {
+        if grouped.is_none() && cursor.is_none() && grok.is_none() { paths.push(std.path.join(opts.root, "cursor_grok")) }
+        return move paths
+    }
+    if grouped.is_some() { return move paths }
+    let home = std.sys.home_dir() ?? ""
+    if cursor.is_none() {
+        let linux_root = under(std.sys.Env.var("XDG_CONFIG_HOME") ?? under(home, ".config"), "Cursor/User")
+        let mac_root = under(home, "Library/Application Support/Cursor/User")
+        for dir in [linux_root.clone(), mac_root.clone()] {
+            if !dir.is_empty() {
+                paths.push(under(dir, "globalStorage"))
+                paths.push(under(dir, "workspaceStorage"))
+            }
+        }
+    }
+    if grok.is_none() && !home.is_empty() {
+        paths.push(under(home, ".grok/sessions"))
+        paths.push(under(home, ".grok/agent-host/sessions"))
+    }
+    move paths
+}
+
+pub fn overlap(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.is_empty() || b.is_empty() { return false }
+    let left = std.sys.Fs.resolve(a) ?? std.path.normalize(a)
+    let right = std.sys.Fs.resolve(b) ?? std.path.normalize(b)
+    left == right || left == "/" || right == "/" || left.starts_with("$right/") || right.starts_with("$left/")
+}

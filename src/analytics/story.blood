@@ -1,0 +1,27 @@
+namespace wrapped.analytics
+
+pub fn fallback(s: Summary) -> Story {
+    if s.turns == 0 {
+        return Story {
+            archetype_title: "The Blank Canvas", archetype_tagline: "No recorded turns this year.",
+            year_story: "No supported token records landed in this year. This can mean an empty log, a different storage path, or a harness that does not record usage.",
+            fun_roasts: ["The charts took a quiet day.", "The streak counter is still at the starting line.", "No tokens, no tales."],
+            next_year_tips: ["Check a harness path override.", "Try a year with known activity.", "Use the fixture demo to preview a populated report."]
+        }
+    }
+    let name = if s.tokens.cache_hit_rate >= 75.0 { "The Context Keeper" }
+        else if s.night_owl_score >= 50.0 { "The Midnight Maintainer" }
+        else if s.early_bird_score >= 50.0 { "The Dawn Compiler" }
+        else if s.harnesses.len() >= 3 { "The Switchboard" }
+        else if s.longest_streak >= 7 { "The Streak Architect" }
+        else { "The Session Pilot" }
+    let top = s.harnesses[0].name
+    let h = s.peak_hour
+    Story {
+        archetype_title: name,
+        archetype_tagline: "${s.active_days} active days. ${s.sessions} sessions. One year of building.",
+        year_story: "${s.turns} recorded turns made up your year. $top carried the largest share of tokens. Your busiest day was ${s.busiest_day.date}, with ${s.busiest_day.turns} turns.",
+        fun_roasts: ["Your calendar has receipts: ${s.active_days} active days.", "The $h:00 UTC hour got the most repeat business.", "$top won the token election."],
+        next_year_tips: ["Compare a heavy session with a typical one before changing models.", "Keep reusable instructions consistent to increase cache reuse.", "Use priced coverage, not the estimate alone, when comparing API costs."]
+    }
+}

@@ -1,0 +1,122 @@
+namespace wrapped.llm
+
+priv fn fixture() -> wrapped.analytics.Summary {
+    wrapped.analytics.Summary {
+        year: 2026, months: [], heatmap: [],
+        turns: 5, sessions: 3, active_days: 2, longest_streak: 2, peak_hour: 21,
+        tokens: wrapped.analytics.Tokens { input: 80, output: 16, cache_read: 70, total: 166 },
+        harnesses: [
+            wrapped.analytics.Breakdown { name: "Claude Code", tokens: 100, turns: 4, share: 60.0 },
+            wrapped.analytics.Breakdown { name: "private-harness-secret", tokens: 66, turns: 1, share: 40.0 }
+        ],
+        models: [wrapped.analytics.Breakdown { name: "gpt-private-model-secret", tokens: 16 }, wrapped.analytics.Breakdown { name: "gpt-5.2-codex", tokens: 150 }],
+        heaviest_sessions: [wrapped.analytics.Session { session_id: "private-session-secret", harness: "/Users/private-project", tokens: 166, turns: 5, duration_seconds: 5 }],
+        estimated_cost_usd: .Some(999.0),
+        story: wrapped.analytics.Story { year_story: "private-previous-story" }
+    }
+}
+
+priv const VALID: str = r#"{"archetype_title":"Night pilot","archetype_tagline":"Always building","year_story":"Five turns. Two active days. Plenty of momentum.","fun_roasts":["One","Two","Three"],"next_year_tips":["A","B","C"]}"#
+
+priv layer MockProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.cwd.starts_with("/tmp/.agent-wrapped-llm.")
+        assert cmd.timeout_ns == 90000000000
+        assert cmd.raw_win_args.is_none()
+        assert cmd.args[cmd.args.len() - 1].contains("\"turns\":5")
+        assert !cmd.args[cmd.args.len() - 1].contains("secret")
+        assert !cmd.args[cmd.args.len() - 1].contains("estimated_cost")
+        if cmd.program == "claude" {
+            assert cmd.args.contains("--bare")
+            assert cmd.args.contains("--strict-mcp-config")
+            assert cmd.args.contains("--tools")
+            assert cmd.args.contains("")
+            assert cmd.args.contains("--no-session-persistence")
+        } else {
+            assert cmd.program == "codex"
+            assert cmd.args.contains("--ephemeral")
+            assert cmd.args.contains("read-only")
+            assert cmd.args.contains("--ignore-user-config")
+            assert cmd.args.contains("mcp_servers={}")
+            assert cmd.args.contains("features.shell_tool=false")
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: VALID, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "LLM sends aggregate facts only, never private labels or aliases" {
+    let facts = anonymized_facts(fixture())
+    assert !facts.contains("private")
+    assert !facts.contains("session_id")
+    assert !facts.contains("project_id")
+    assert !facts.contains("estimated_cost")
+    assert !facts.contains("story")
+    assert facts.contains("Claude Code")
+    assert facts.contains("gpt-5.2-codex")
+    assert facts.contains("unknown")
+    assert facts.contains("Other")
+}
+
+test "LLM rejects unknown, duplicate, missing, malformed and unsafe fields" {
+    assert parse_story(VALID).is_some()
+    assert parse_story("{}").is_none()
+    assert parse_story("not-json").is_none()
+    assert parse_story("${VALID} trailing prose").is_none()
+    assert parse_story(VALID.replace("\"archetype_tagline\":", "\"archetype_title\":")).is_none()
+    assert parse_story(VALID.replace("\"archetype_tagline\":", "\"unexpected\":")).is_none()
+    assert parse_story(VALID.replace("\"Always building\"", "123")).is_none()
+    assert parse_story(VALID.replace("\"One\",\"Two\",\"Three\"", "\"One\"")).is_none()
+    assert parse_story(VALID.replace("Night pilot", "</script>")).is_none()
+    assert parse_story(VALID.replace("Night pilot", "/Users/secret")).is_none()
+    assert parse_story(VALID.replace("Night pilot", "/private/secret")).is_none()
+    assert parse_story(VALID.replace("Night pilot", "name@example.com")).is_none()
+}
+
+test "LLM connects Claude and Codex via mocked Process and cleans scratch" {
+    provide { std.sys.MemFs, std.sys.Env.Test, MockProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let summary = fixture()
+        let .Some(a) = enrich("claude", summary) else { assert false; return }
+        assert a.archetype_title == "Night pilot"
+        let .Some(b) = enrich("codex", summary) else { assert false; return }
+        assert b.fun_roasts.len() == 3
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}
+
+test "LLM empty and unsupported responses fall back without real execution" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let summary = fixture()
+        assert enrich("claude", summary).is_none()
+        assert enrich("invalid-provider", summary).is_none()
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}
+
+priv layer FailedProcess: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output { status: .Code { code: 7 }, stdout: VALID, stderr: "provider failed" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "LLM nonzero exit falls back even if stdout resembles a valid story" {
+    provide { std.sys.MemFs, std.sys.Env.Test, FailedProcess } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        assert enrich("codex", fixture()).is_none()
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}

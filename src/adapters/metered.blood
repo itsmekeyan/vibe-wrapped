@@ -1,0 +1,57 @@
+namespace wrapped.adapters.metered
+
+/// The ordered map retains only normalized metadata; never keep the source transcript.
+pub struct Records {
+    pub entries: Map<str, wrapped.UsageEvent> = Map.new()
+    pub scanned: u64 = 0
+    pub skipped: u64 = 0
+}
+
+pub fn Records.put(mut records: Records, key: str, move event: wrapped.UsageEvent) {
+    records.entries.insert(key.clone(), move event)
+}
+
+pub fn Records.finish(move records: Records, harness: str) -> wrapped.ScanResult {
+    let events: Vec<wrapped.UsageEvent> = []
+    for (_, event) in move records.entries.into_entries() { events.push(move event) }
+    let summary = wrapped.ScanSummary { harness: harness.clone(), files_scanned: records.scanned, events_parsed: events.len(), skipped_lines: records.skipped }
+    wrapped.ScanResult { events: move events, summary: move summary }
+}
+
+/// A single completely validated JSON document. Trailing garbage is not a valid row.
+pub fn document(line: str) -> std.json.Cursor fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(line)
+    let .Some(_) = cursor.next_doc()? else { fail std.json.Bad { at: 0, field: .None, expected: "JSON value", found: .Other } }
+    if !cursor.at_end() { fail std.json.Bad { at: cursor.offset(), field: .None, expected: "end of input", found: .Other } }
+    std.json.Cursor.new(line)
+}
+
+pub fn required(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let value = c.field(key)?.as_str()?
+    if value.is_empty() || value.len() > 2048 { fail std.json.Bad { at: c.offset(), field: .None, expected: "identifier", found: .Other } }
+    value
+}
+
+/// Missing (optional) counters are zero; refuse malformed and infeasibly large counters.
+pub fn number(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let value = c.u64_or(key, 0)?
+    if value > 1000000000000 { fail std.json.Bad { at: c.offset(), field: .None, expected: "token count", found: .Other } }
+    value
+}
+
+pub fn time(c: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
+    let v = c.field(key)?
+    let parsed = if (v.kind()?) is .Str { wrapped.common.timestamp(v.as_str()?) } else { wrapped.common.timestamp("${v.as_u64()?}") }
+    let .Some(t) = parsed else { fail std.json.Bad { at: c.offset(), field: .None, expected: "timestamp", found: .Other } }
+    t
+}
+
+pub fn nonempty(n: u64) fails { std.json.Bad } {
+    if n == 0 { fail std.json.Bad { at: 0, field: .None, expected: "positive reported usage", found: .Other } }
+}
+
+pub fn file_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(wrapped.common.read_log(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}

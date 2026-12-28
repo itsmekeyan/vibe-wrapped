@@ -1,0 +1,146 @@
+namespace wrapped.analytics
+
+priv struct SessionState {
+    priv key: str
+    priv harness: str
+    priv first: i64
+    priv last: i64
+    priv turns: u64 = 0
+    priv tokens: u64 = 0
+}
+
+priv fn percentage(n: u64, total: u64) -> f64 {
+    if total == 0 { 0.0 } else { n.to_f64() * 100.0 / total.to_f64() }
+}
+
+priv fn note_group(mut groups: Vec<Breakdown>, mut index: Map<str, u64>, name: str, tokens: u64, est: Option<wrapped.pricing.Estimate>) {
+    let pos = index.get(name) ?? groups.len()
+    if pos == groups.len() {
+        index.insert(name.clone(), pos)
+        groups.push(Breakdown { name: name.clone() })
+    }
+    groups[pos].tokens = groups[pos].tokens.saturating_add(tokens)
+    groups[pos].turns += 1
+    if est is .Some(e) {
+        groups[pos].estimated_cost_usd = .Some((groups[pos].estimated_cost_usd ?? 0.0) + e.cost)
+    }
+}
+
+priv fn rank_groups(mut groups: Vec<Breakdown>, total: u64) {
+    for g in mut groups { g.share = percentage(g.tokens, total) }
+    groups.sort_by { a, b =>
+        if a.tokens != b.tokens { b.tokens.cmp(a.tokens) } else { a.name.cmp(b.name) }
+    }
+}
+
+priv fn note_session(mut rows: Vec<SessionState>, mut index: Map<str, u64>, e: wrapped.UsageEvent, tokens: u64) {
+    let key = "${e.harness.len()}:${e.harness}${e.session_id}"
+    let pos = index.get(key) ?? rows.len()
+    if pos == rows.len() {
+        index.insert(key.clone(), pos)
+        rows.push(SessionState { key: move key, harness: e.harness.clone(), first: e.timestamp, last: e.timestamp })
+    }
+    rows[pos].first = std.num.min(rows[pos].first, e.timestamp)
+    rows[pos].last = std.num.max(rows[pos].last, e.timestamp)
+    rows[pos].tokens = rows[pos].tokens.saturating_add(tokens)
+    rows[pos].turns += 1
+}
+
+priv fn grade(rate: f64, has_input: bool) -> str {
+    if !has_input { "N/A" }
+    else if rate >= 80.0 { "A" }
+    else if rate >= 60.0 { "B" }
+    else if rate >= 40.0 { "C" }
+    else if rate >= 20.0 { "D" }
+    else { "E" }
+}
+
+/// Pure; all I/O and optional narration live outside the analytics engine.
+/// Counters saturate rather than trapping on nonsensically large local records.
+pub fn summarize(events: [wrapped.UsageEvent], scans: [wrapped.ScanSummary], year: i32) -> Summary {
+    let days: u64 = if std.time.is_leap(year) { 366 } else { 365 }
+    let jan = std.time.days_from_civil(std.time.Date { year, month: 1, day: 1 })
+    let start = jan * 86400
+    let end = start + days.to_i64() * 86400
+    let daily: Vec<Day> = Vec.filled(days, Day {})
+    let hours: Vec<u64> = Vec.filled(24, 0)
+    let s = Summary { year, months: Vec.filled(12, 0u64), heatmap: Vec.filled(7, Vec.filled(24, 0u64)), scan_summary: scans.to_vec() }
+    let harness_index: Map<str, u64> = Map.new()
+    let model_index: Map<str, u64> = Map.new()
+    let session_index: Map<str, u64> = Map.new()
+    let session_rows: Vec<SessionState> = []
+    let night: u64 = 0
+    let early: u64 = 0
+    for e in events {
+        if e.timestamp < start || e.timestamp >= end { continue }
+        let dt = (e.timestamp - start).to_u64()
+        let day = dt / 86400
+        let hour = (dt % 86400) / 3600
+        let calendar_day = jan + day.to_i64()
+        let date = std.time.civil_from_days(calendar_day)
+        let weekday = (((calendar_day + 3) % 7 + 7) % 7).to_u64()
+        let month = date.month.to_u64() - 1
+        let total = e.input_tokens.saturating_add(e.output_tokens).saturating_add(e.cache_read_tokens).saturating_add(e.cache_write_tokens)
+        s.tokens.input = s.tokens.input.saturating_add(e.input_tokens)
+        s.tokens.output = s.tokens.output.saturating_add(e.output_tokens)
+        s.tokens.cache_read = s.tokens.cache_read.saturating_add(e.cache_read_tokens)
+        s.tokens.cache_write = s.tokens.cache_write.saturating_add(e.cache_write_tokens)
+        s.tokens.total = s.tokens.total.saturating_add(total)
+        s.turns += 1
+        daily[day].tokens = daily[day].tokens.saturating_add(total)
+        daily[day].turns += 1
+        s.months[month] = s.months[month].saturating_add(total)
+        s.heatmap[weekday][hour] += 1
+        hours[hour] += 1
+        if hour >= 22 || hour < 5 { night += 1 }
+        if hour >= 5 && hour < 10 { early += 1 }
+        let cost = wrapped.pricing.estimate(e)
+        if cost is .Some(p) {
+            s.priced_tokens = s.priced_tokens.saturating_add(total)
+            s.estimated_cost_usd = .Some((s.estimated_cost_usd ?? 0.0) + p.cost)
+            s.estimated_cache_savings_usd = .Some((s.estimated_cache_savings_usd ?? 0.0) + p.savings)
+        } else { s.unpriced_tokens = s.unpriced_tokens.saturating_add(total) }
+        note_group(mut s.harnesses, mut harness_index, e.harness, total, cost)
+        note_group(mut s.models, mut model_index, e.model, total, cost)
+        note_session(mut session_rows, mut session_index, e, total)
+    }
+    rank_groups(mut s.harnesses, s.tokens.total)
+    rank_groups(mut s.models, s.tokens.total)
+    let input = s.tokens.input.saturating_add(s.tokens.cache_read).saturating_add(s.tokens.cache_write)
+    s.tokens.cache_hit_rate = percentage(s.tokens.cache_read, input)
+    s.cache_grade = grade(s.tokens.cache_hit_rate, input > 0)
+    s.night_owl_score = percentage(night, s.turns)
+    s.early_bird_score = percentage(early, s.turns)
+    let streak: u64 = 0
+    for d in 0..days {
+        if daily[d].turns == 0 { streak = 0; continue }
+        s.active_days += 1
+        streak += 1
+        s.longest_streak = std.num.max(streak, s.longest_streak)
+        if daily[d].turns > s.busiest_day.turns || (daily[d].turns == s.busiest_day.turns && daily[d].tokens > s.busiest_day.tokens) {
+            s.busiest_day = Day { date: std.time.format_date(std.time.civil_from_days(jan + d.to_i64())), tokens: daily[d].tokens, turns: daily[d].turns }
+        }
+    }
+    for hour in 0u64..24 {
+        if hours[hour] > hours[s.peak_hour] { s.peak_hour = hour }
+    }
+    session_rows.sort_by { a, b =>
+        if a.tokens != b.tokens { b.tokens.cmp(a.tokens) } else { a.key.cmp(b.key) }
+    }
+    s.sessions = session_rows.len()
+    for i in 0..std.num.min(s.sessions, 5) {
+        let row = session_rows[i]
+        // Even a broken adapter cannot reveal a raw workspace/session identifier.
+        s.heaviest_sessions.push(Session { session_id: "Session ${i + 1}", harness: row.harness.clone(), tokens: row.tokens, turns: row.turns, duration_seconds: (row.last - row.first).to_u64() })
+    }
+    let max_usd = -1.0
+    for m in s.models {
+        if m.estimated_cost_usd is .Some(usd) && usd > max_usd {
+            max_usd = usd
+            s.spend_driver = "${m.name} (largest priced estimate)"
+        }
+    }
+    if max_usd < 0.0 && !s.models.is_empty() { s.spend_driver = "${s.models[0].name} (most tokens; no price available)" }
+    s.story = fallback(s)
+    move s
+}

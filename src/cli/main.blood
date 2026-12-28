@@ -1,0 +1,11 @@
+namespace wrapped
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let year = std.time.utc(std.sys.Clock.wall()).date.year
+        try { wrapped.cli.run(std.os.args(), year)? } catch {
+            wrapped.cli.Invalid { reason } => { std.sys.Stdio.eprintln("agent-wrapped: $reason"); 2 },
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("agent-wrapped: I/O error (${kind.message()}). Check output location and permissions."); 1 },
+        }
+    }
+}

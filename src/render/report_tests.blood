@@ -1,0 +1,8 @@
+namespace wrapped.render
+
+test "report data cannot close the script element" {
+    let report = html(r#"{"model":"</script><b>&"}"#)
+    assert !report.contains("</script><b>")
+    assert report.contains(r#"\u003c/script\u003e\u003cb\u003e\u0026"#)
+    assert !report.contains("__WRAPPED_SUMMARY_JSON__")
+}

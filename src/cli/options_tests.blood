@@ -1,0 +1,51 @@
+namespace wrapped.cli
+
+test "fixture root never falls back to host harnesses" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("AGENT_WRAPPED_CODEX_PATH", "/secret")
+        let opts = parse(["--root", "fixtures", "--year", "2026", "--json", "--no-llm"], 2000)?
+        assert root(opts, "codex") == "fixtures/codex"
+        assert editor_roots(opts) == ["fixtures/cursor_grok"]
+        assert opts.year == 2026 && opts.no_llm && opts.json && opts.json_file.is_empty()
+    }
+}
+
+test "overrides preserve equals signs and override fixture discovery" {
+    provide { std.sys.Env.Test } {
+        let opts = parse(["--path", "pi=a=b", "--root", "fixtures", "--json", "out.json"], 2026)?
+        assert root(opts, "pi") == "a=b"
+        assert opts.json_file == "out.json"
+        assert opts.out == "agent-wrapped-2026.html"
+    }
+}
+
+test "invalid option values and duplicate paths are refused before scanning" {
+    assert (try parse(["--year", "1800"], 2026)).is_err()
+    assert (try parse(["--out", "notes.txt"], 2026)).is_err()
+    assert (try parse(["--path", "nope=a"], 2026)).is_err()
+    assert (try parse(["--path", "pi=a", "--path", "pi=b"], 2026)).is_err()
+}
+
+test "overlap checks path components not common letter prefixes" {
+    provide { std.sys.MemFs } {
+        assert overlap("/a/pi", "/a/pi/sessions")
+        assert overlap("/a/pi/./sessions", "/a/pi/sessions")
+        assert !overlap("/a/pi", "/a/piper")
+    }
+}
+
+test "force refuses existing source files, new files in inputs, and symlinked input ancestors" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("data/gemini")?
+        std.sys.write_text("data/gemini/session.json", "{}")?
+        std.sys.Fs.symlink("data/gemini", "alias")?
+        let direct = parse(["--root", "data", "--json", "data/gemini/session.json", "--force"], 2026)?
+        let linked = parse(["--root", "data", "--out", "alias/new.html", "--force"], 2026)?
+        let safe = parse(["--root", "data", "--out", "other.html"], 2026)?
+        let a = try { protect_outputs(direct)?; true } catch { Invalid { .. } => false, _ => ? }
+        let b = try { protect_outputs(linked)?; true } catch { Invalid { .. } => false, _ => ? }
+        assert !a && !b
+        protect_outputs(safe)?
+        assert std.sys.Fs.read_text("data/gemini/session.json")? == "{}"
+    }
+}

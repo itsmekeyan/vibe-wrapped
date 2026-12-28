@@ -1,0 +1,48 @@
+namespace wrapped.adapters.claude
+
+test "Claude folds streamed blocks into a single provider message" {
+    let text = """
+{"type":"assistant","uuid":"block1","sessionId":"secret-session","cwd":"/private/client","timestamp":"2026-01-01T00:00:00Z","message":{"id":"msg1","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":100,"cache_creation_input_tokens":20}}}
+{"type":"assistant","uuid":"block2","sessionId":"secret-session","cwd":"/private/client","timestamp":"2026-01-01T00:01:00Z","message":{"id":"msg1","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":7,"cache_read_input_tokens":100,"cache_creation_input_tokens":20}}}
+{"type":"user","message":{"content":"private text"}}
+{"type":"assistant",
+{"type":"assistant","message":{"id":"bad","usage":{"output_tokens":-3}}}
+{"type":"assistant","message":{"id":"invalid-time","usage":{"output_tokens":3}}}
+"""
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/logs/nested")?
+        std.sys.write_text("/logs/nested/agent.jsonl", text)?
+        std.sys.write_text("/logs/notes.txt", "not jsonl")?
+        let r = scan("/logs")
+        assert r.summary.files_scanned == 1
+        assert r.summary.skipped_lines == 3
+        assert r.events.len() == 1
+        let e = r.events[0]
+        assert e.input_tokens == 10
+        assert e.output_tokens == 7
+        assert e.cache_read_tokens == 100
+        assert e.cache_write_tokens == 20
+        assert e.session_id != "secret-session"
+        assert !e.project_id.contains("private")
+        assert e.harness == "Claude Code"
+        assert e.model == "claude-sonnet-4-5"
+    }
+}
+
+test "absent directory is a successful empty scan" {
+    provide { std.sys.MemFs } {
+        assert scan("/no-logs").summary.files_scanned == 0
+    }
+}
+
+test "older streamed copies cannot overwrite a completed newer response" {
+    let base = r#"{"type":"assistant","sessionId":"s","timestamp":"2026-01-02T10:00:10Z","message":{"id":"shared-id","model":"gpt-5","usage":{"input_tokens":30,"output_tokens":20}}}"#
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/x")?
+        std.sys.write_text("/x/a-live.jsonl", base)?
+        std.sys.write_text("/x/z-copy.jsonl", base.replace("10:00:10Z", "10:00:08Z").replace("20}", "2}"))?
+        let result = scan("/x")
+        assert result.events.len() == 1
+        assert result.events[0].output_tokens == 20
+    }
+}

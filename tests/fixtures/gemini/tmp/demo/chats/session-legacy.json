@@ -1,0 +1,1 @@
+{"sessionId":"demo-gemini-legacy","projectHash":"demo-project","startTime":"2026-09-20T15:03:00Z","messages":[{"id":"old1","type":"gemini","timestamp":"2026-09-20T15:03:06Z","model":"gemini-2.5-pro","tokens":{"input":100,"output":30,"cached":25,"thoughts":3,"tool":0,"total":133}}]}

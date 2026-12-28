@@ -1,0 +1,94 @@
+namespace wrapped.adapters.gemini
+
+test "Gemini JSONL deduplicates revisions, ignores user content, and adds disjoint tool/thought tokens" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("chats")?
+        let header = r#"{"sessionId":"session-private","projectHash":"private-project"}"#
+        let record = r#"{"id":"m1","type":"gemini","timestamp":"2026-02-03T09:00:00Z","model":"gemini-2.5-flash","tokens":{"input":180,"output":40,"cached":25,"thoughts":15,"tool":8,"total":243}}"#
+        let text = std.text.join([header, r#"{"type":"user","content":"unmetered private words"}"#, "not json", record, record.replace("180","200")], "\n")
+        std.sys.write_text("chats/session-1.jsonl", text)?
+        std.sys.write_text("chats/settings.json", "ignored")?
+        let result = scan("chats")
+        assert result.summary.files_scanned == 1 && result.summary.skipped_lines == 1
+        assert result.events.len() == 1 && result.summary.events_parsed == 1
+        let e = result.events[0]
+        assert e.input_tokens == 183 && e.cache_read_tokens == 25
+        assert e.output_tokens == 55 && e.cache_write_tokens == 0
+        assert e.session_id != "session-private" && !e.project_id.contains("private-project")
+    }
+}
+
+test "Gemini JSON includes one assistant with tokens and fails closed on malformed counts" {
+    provide { std.sys.MemFs } {
+        let data = r#"{"sessionId":"s","projectHash":"p","messages":[{"id":"bad","type":"gemini","timestamp":"2026-01-01T00:00:00Z","tokens":{"input":5,"cached":100}},{"id":"valid","type":"gemini","timestamp":"2026-01-02T00:00:00Z","model":"gemini-2.5-pro","tokens":{"input":30,"output":6}}]}"#
+        std.sys.write_text("session-old.json", data)?
+        let result = scan("session-old.json")
+        assert result.summary.events_parsed == 1 && result.summary.skipped_lines == 1
+        assert result.events[0].input_tokens == 30 && result.events[0].output_tokens == 6
+        assert scan("nonexistent").summary.files_scanned == 0
+    }
+}
+
+test "Gemini JSONL continues after a row containing invalid UTF-8 bytes" {
+    provide { std.sys.MemFs } {
+        let line = r#"{"id":"a","type":"gemini","timestamp":"2026-04-01T12:00:00Z","tokens":{"input":12}}"#
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(line)
+        buf.push_byte(10)
+        buf.push_byte(255)
+        buf.push_byte(254)
+        buf.push_byte(10)
+        buf.push_str(line.replace(r#""a""#, r#""b""#))
+        std.sys.Fs.write("session-bytes.jsonl", buf.into_vec())?
+        let result = scan("session-bytes.jsonl")
+        assert result.summary.events_parsed == 2 && result.summary.skipped_lines == 1
+    }
+}
+
+namespace wrapped.adapters.opencode
+
+test "OpenCode legacy message directories select assistant metadata and exclude credentials" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("data/storage/message/s1")?
+        std.sys.write_text("data/auth.json", "not JSON; must not be scanned")?
+        std.sys.write_text("data/storage/message/s1/msg_1.json", r#"{"role":"assistant","id":"m1","sessionID":"s1","time":{"created":1767225600123},"modelID":"gpt-4o","tokens":{"input":32,"output":9,"reasoning":5,"cache":{"read":18,"write":4}}}"#)?
+        std.sys.write_text("data/storage/message/s1/msg_2.json", r#"{"role":"user","content":"private"}"#)?
+        std.sys.write_text("data/storage/message/s1/msg_3.json", "{")?
+        let result = scan("data")
+        assert result.summary.files_scanned == 3 && result.summary.skipped_lines == 1
+        assert result.events.len() == 1
+        let e = result.events[0]
+        assert e.timestamp == 1767225600 && e.output_tokens == 14
+        assert e.input_tokens == 32 && e.cache_read_tokens == 18 && e.cache_write_tokens == 4
+        assert !e.session_id.contains("s1") && e.model == "gpt-4o"
+    }
+}
+
+namespace wrapped.adapters.cursor_grok
+
+test "Grok turns ignore cumulative session and model-level duplicates and overlapping roots" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("sessions/abc")?
+        let data = r#"{"sessionId":"s","session":{"inputTokens":999},"turns":[{"turnNumber":1,"endedAt":"2026-06-10T04:30:00Z","inputTokens":100,"outputTokens":20,"cachedReadTokens":40,"cacheCreationTokens":5,"reasoningTokens":8,"primaryModelId":"grok-4","modelUsage":{"grok-4":{"inputTokens":100}}},{"turnNumber":2,"inputTokens":99}]}"#
+        std.sys.write_text("sessions/abc/usage.json", data)?
+        let result = scan_roots(["sessions","sessions/abc","sessions/abc/usage.json"])
+        assert result.summary.files_scanned == 1 && result.summary.skipped_lines == 1
+        assert result.events.len() == 1
+        let e = result.events[0]
+        assert e.harness == "Grok Build" && e.input_tokens == 55 && e.output_tokens == 20
+        assert e.cache_read_tokens == 40 && e.cache_write_tokens == 5 && e.model == "grok-4"
+    }
+}
+
+test "Cursor positive bubble and zero placeholders are not conflated" {
+    let records = wrapped.adapters.metered.Records {}
+    let good = r#"{"key":"bubbleId:the-session:b1","stamp":"2026-03-01T00:00:01Z","input":400,"output":9,"model":"gpt-4o"}"#
+    bubble(good, mut records)?
+    bubble(good, mut records)?
+    let zero = try bubble(good.replace("400", "0").replace("9", "0"), mut records)
+    assert zero.is_err()
+    let result = wrapped.adapters.metered.Records.finish(move records, "Cursor / Grok Build")
+    assert result.events.len() == 1 && result.events[0].input_tokens == 400
+    assert result.events[0].output_tokens == 9 && result.events[0].harness == "Cursor"
+    assert !result.events[0].session_id.contains("the-session")
+}

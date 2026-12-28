@@ -1,0 +1,4 @@
+{"type":"session","id":"pi-demo","version":3,"timestamp":"2026-05-05T08:00:00Z","cwd":"/synthetic/toolbox"}
+{"type":"message","id":"p1","parentId":null,"timestamp":"2026-05-05T08:05:00Z","message":{"role":"assistant","model":"gpt-5","content":[],"usage":{"input":2200,"output":600,"cacheRead":900,"cacheWrite":0,"totalTokens":3700},"stopReason":"stop"}}
+{"type":"message","id":"p2","parentId":null,"timestamp":"2026-05-06T09:00:00Z","message":{"role":"assistant","model":"gpt-5","content":[],"usage":{"input":3300,"output":900,"cacheRead":1100,"cacheWrite":300,"totalTokens":5600},"stopReason":"stop"}}
+{"type":"message","id":"p3","message":{"role":"toolResult"}}

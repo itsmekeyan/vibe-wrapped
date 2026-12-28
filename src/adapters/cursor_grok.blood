@@ -1,0 +1,84 @@
+namespace wrapped.adapters.cursor_grok
+
+// These are different products. This adapter shares discovery/reporting, never token conventions.
+priv fn turn(c: std.json.Cursor, sid: str, mut records: wrapped.adapters.metered.Records) fails { std.json.Bad } {
+    let index = c.field("turnNumber")?.as_u64()?
+    let total_input = wrapped.adapters.metered.number(c, "inputTokens")?
+    let read = wrapped.adapters.metered.number(c, "cachedReadTokens")?
+    let write = wrapped.adapters.metered.number(c, "cacheCreationTokens")?
+    let output = wrapped.adapters.metered.number(c, "outputTokens")?
+    wrapped.adapters.metered.nonempty(total_input + output)?
+    if read + write > total_input { fail std.json.Bad { at: c.offset(), field: .None, expected: "valid cache subset", found: .Other } }
+    // modelUsage and session are alternative breakdowns of these same totals.
+    // For a multi-model turn the exact split cannot be represented by one event.
+    let model = if c.opt_field("modelUsage")? is .Some(models) {
+        let list = models
+        let _ = list.next_field()?
+        if list.next_field()?.is_some() { "unknown" } else { wrapped.common.model(wrapped.common.text(c, "primaryModelId")) }
+    } else { wrapped.common.model(wrapped.common.text(c, "primaryModelId")) }
+    let event = wrapped.UsageEvent { timestamp: wrapped.adapters.metered.time(c, "endedAt")?, harness: "Grok Build", model: move model, input_tokens: total_input - read - write, output_tokens: output, cache_read_tokens: read, cache_write_tokens: write, session_id: sid.clone(), project_id: "unknown" }
+    records.put("${sid}:$index", move event)
+}
+
+priv fn grok(source: str, mut records: wrapped.adapters.metered.Records) fails { std.json.Bad } {
+    let c = wrapped.adapters.metered.document(source)?
+    let sid = wrapped.common.alias("session-grok", wrapped.adapters.metered.required(c, "sessionId")?)
+    let turns = c.field("turns")?
+    while turns.next_elem()? is .Some(item) {
+        try { turn(item, sid, mut records)? } catch { std.json.Bad { .. } => records.skipped += 1 }
+    }
+}
+
+priv fn bubble(line: str, mut records: wrapped.adapters.metered.Records) fails { std.json.Bad } {
+    let c = wrapped.adapters.metered.document(line)?
+    let key = wrapped.adapters.metered.required(c, "key")?
+    let parts = key.split(":")
+    if parts.len() < 3 || parts[1].is_empty() { fail std.json.Bad { at: 0, field: .None, expected: "bubble key", found: .Other } }
+    let input = wrapped.adapters.metered.number(c, "input")?
+    let output = wrapped.adapters.metered.number(c, "output")?
+    // Cursor often writes 0/0 placeholders, not actual metering. Do not estimate from text.
+    wrapped.adapters.metered.nonempty(input + output)?
+    let sid = wrapped.common.alias("session-cursor", parts[1])
+    let event = wrapped.UsageEvent { timestamp: wrapped.adapters.metered.time(c, "stamp")?, harness: "Cursor", model: wrapped.common.model(wrapped.common.text(c, "model")), input_tokens: input, output_tokens: output, session_id: move sid, project_id: "unknown" }
+    records.put(key, move event)
+}
+
+priv fn cursor(path: str, mut records: wrapped.adapters.metered.Records) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let sql = r"SELECT CASE WHEN NOT json_valid(value) THEN '{}' ELSE json_object('key',key,'model',json_extract(value,'$.modelInfo.modelName'),'input',coalesce(json_extract(value,'$.tokenCount.inputTokens'),0),'output',coalesce(json_extract(value,'$.tokenCount.outputTokens'),0),'stamp',coalesce(json_extract(value,'$.createdAt'),json_extract(value,'$.timingInfo.clientStartTime'))) END FROM cursorDiskKV WHERE key GLOB 'bubbleId:*' AND CASE WHEN json_valid(value) THEN json_extract(value,'$.type')=2 ELSE 1 END"
+    let .Some(rows) = wrapped.adapters.sqlite_reader.rows(path, ["cursorDiskKV"], [sql]) else { records.skipped += 1; return }
+    let bytes: [u8] = rows
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let start = pos
+        let end = std.bytes.next_line(bytes, mut pos)
+        if end == start { continue }
+        try { bubble(rows[start..end].clone(), mut records)? } catch { std.json.Bad { .. } => records.skipped += 1 }
+    }
+}
+
+priv fn scan_one(root: str, mut records: wrapped.adapters.metered.Records, mut seen: Set<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for path in wrapped.common.files(root, "usage.json") {
+        if (std.path.file_name(path) ?? "") != "usage.json" { continue }
+        if !seen.insert(path.clone()) { continue }
+        records.scanned += 1
+        let .Some(source) = wrapped.adapters.metered.file_text(path) else { records.skipped += 1; continue }
+        try { grok(source, mut records)? } catch { std.json.Bad { .. } => records.skipped += 1 }
+    }
+    for path in wrapped.common.files(root, "state.vscdb") {
+        if (std.path.file_name(path) ?? "") != "state.vscdb" { continue }
+        if !seen.insert(path.clone()) { continue }
+        records.scanned += 1
+        cursor(path, mut records)
+    }
+}
+
+pub fn scan_roots(roots: Vec<str>) -> wrapped.ScanResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let records = wrapped.adapters.metered.Records {}
+    let seen: Set<str> = Set.new()
+    for root in roots { scan_one(root, mut records, mut seen) }
+    wrapped.adapters.metered.Records.finish(move records, "Cursor / Grok Build")
+}
+
+pub fn scan(root: str) -> wrapped.ScanResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    scan_roots([root.clone()])
+}

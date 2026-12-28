@@ -1,0 +1,27 @@
+# Local build outputs
+/agent-wrapped
+/agent-wrapped.exe
+/build/
+/dist/
+/target/
+/.blood/
+/.blood-cache/
+/.vscode/
+/.DS_Store
+*.pyc
+__pycache__/
+
+# Reports may contain private aggregates. Only synthetic inputs are committed.
+/agent-wrapped-*.html
+/agent-wrapped-*.json
+/vibe-wrapped-*.png
+/demo*.html
+/demo*.json
+/my-*.html
+/my-*.json
+*.db
+*.db-shm
+*.db-wal
+*.vscdb
+*.vscdb-shm
+*.vscdb-wal

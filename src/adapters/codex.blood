@@ -1,0 +1,91 @@
+namespace wrapped.adapters.codex
+
+pub fn scan(root: str) -> wrapped.ScanResult needs { std.sys.Fs } {
+    let result = wrapped.ScanResult { summary: wrapped.ScanSummary { harness: "Codex CLI" } }
+    let seen: Map<str, u64> = Map.new()
+    for path in wrapped.common.files(root, ".jsonl") {
+        result.summary.files_scanned += 1
+        let state = State { sid: path.clone(), project: std.path.parent(path) ?? "" }
+        let bad = wrapped.adapters.ledger.visit(path) { row, index => parse(row, path, index, mut state, mut result, mut seen) }
+        result.summary.skipped_lines += bad
+    }
+    result.summary.events_parsed = result.events.len()
+    move result
+}
+
+priv struct State {
+    priv sid: str
+    priv project: str
+    priv model: str = ""
+    priv modern: bool = false
+    priv previous: Option<wrapped.adapters.ledger.Counts> = .None
+}
+
+/// Both cache read and write are parts of Responses API input; reasoning is already
+/// in output. Never sum these against the inclusive input or output values.
+priv fn buckets(usage: std.json.Cursor) -> Option<wrapped.adapters.ledger.Counts> {
+    let c = wrapped.adapters.ledger.counts(usage, fresh: "input_tokens", generated: "output_tokens", read: "cached_input_tokens", write: "cache_write_input_tokens")?
+    if c.read + c.write > c.fresh { return .None }
+    .Some(wrapped.adapters.ledger.Counts { fresh: c.fresh - c.read - c.write, ..c })
+}
+
+priv fn parse(row: std.json.Cursor, path: str, index: u64, mut state: State, mut result: wrapped.ScanResult, mut seen: Map<str, u64>) -> bool {
+    let tag = wrapped.common.text(row, "type")
+    if !(tag == "session_meta" || tag == "turn_context" || tag == "token_usage_record" || tag == "event_msg") { return true }
+    let .Ok(payload) = try row.field("payload") else { return false }
+    if tag == "session_meta" {
+        let sid = wrapped.adapters.ledger.choose(wrapped.common.text(payload, "id"), path)
+        if state.sid != sid { state.previous = .None; state.modern = false }
+        state.sid = move sid
+        state.project = wrapped.adapters.ledger.choose(wrapped.common.text(payload, "cwd"), state.project)
+        return true
+    }
+    if tag == "turn_context" {
+        state.model = wrapped.adapters.ledger.choose(wrapped.common.text(payload, "model"), state.model)
+        return true
+    }
+    if tag == "token_usage_record" {
+        let .Ok(usage) = try payload.field("usage") else { return false }
+        let .Some(c) = buckets(usage) else { return false }
+        let .Some(t) = wrapped.common.timestamp(wrapped.common.text(row, "timestamp")) else { return false }
+        let id = wrapped.common.text(payload, "response_id")
+        if id.is_empty() { return false }
+        state.modern = true
+        if !c.any() { return true }
+        let model = wrapped.adapters.ledger.choose(wrapped.common.text(payload, "model"), state.model)
+        let sid = wrapped.adapters.ledger.choose(wrapped.common.text(payload, "thread_id"), state.sid)
+        wrapped.adapters.ledger.put(mut result, mut seen, "response:$id", wrapped.adapters.ledger.event(t, c, harness: "Codex CLI", model: model.clone(), sid: sid.clone(), project: state.project.clone()))
+        return true
+    }
+    // New Codex persists the authoritative per-response record before the legacy
+    // snapshot. Keep the prefix of a legacy rollout upgraded in-place; discard mirrors.
+    if state.modern || wrapped.common.text(payload, "type") != "token_count" { return true }
+    let .Some(info) = (payload.opt_field("info") ?? .None) else { return true }
+    let last: Option<wrapped.adapters.ledger.Counts> = if (try info.field("last_token_usage")) is .Ok(v) { buckets(v) } else { .None }
+    let total: Option<wrapped.adapters.ledger.Counts> = if (try info.field("total_token_usage")) is .Ok(v) { buckets(v) } else { .None }
+    let c: wrapped.adapters.ledger.Counts = if total is .Some(cur) {
+        let prev = state.previous
+        state.previous = .Some(cur)
+        if prev is .Some(p) {
+            if cur == p { return true }
+            if cur.fresh >= p.fresh && cur.read >= p.read && cur.write >= p.write && cur.generated >= p.generated {
+                wrapped.adapters.ledger.Counts { fresh: cur.fresh - p.fresh, read: cur.read - p.read, write: cur.write - p.write, generated: cur.generated - p.generated }
+            } else {
+                // A resumed thread or compacted rollout can reset cumulative usage.
+                last ?? cur
+            }
+        } else { last ?? cur }
+    } else {
+        let .Some(c) = last else { return false }
+        c
+    }
+    if !c.any() { return true }
+    let .Some(t) = wrapped.common.timestamp(wrapped.common.text(row, "timestamp")) else { return false }
+    // If an archive is copied or forked, identical persisted rows must not add usage.
+    let when = wrapped.common.text(row, "timestamp")
+    let key = if total is .Some(cur) {
+        "snapshot:${state.sid}:$when:${cur.fresh}:${cur.read}:${cur.write}:${cur.generated}"
+    } else { "last:${state.sid}:$when:$index" }
+    wrapped.adapters.ledger.put(mut result, mut seen, key, wrapped.adapters.ledger.event(t, c, harness: "Codex CLI", model: state.model.clone(), sid: state.sid.clone(), project: state.project.clone()))
+    true
+}

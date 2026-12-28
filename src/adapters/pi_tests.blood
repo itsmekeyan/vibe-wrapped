@@ -1,0 +1,28 @@
+namespace wrapped.adapters.pi
+
+test "Pi role filter and disjoint buckets; OMP recognizes optional leading title" {
+    let rows = """
+{"type":"title","title":"not a metric"}
+{"type":"session","id":"pi-user-id","cwd":"/path/with/secret"}
+{"type":"message","id":"a","timestamp":"2026-12-01T17:02:00Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":4,"output":8,"cacheRead":10,"cacheWrite":20,"totalTokens":42}}}
+{"type":"message","id":"a","timestamp":"2026-12-01T17:02:00Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":4,"output":8,"cacheRead":10,"cacheWrite":20,"totalTokens":42}}}
+{"type":"message","id":"u","message":{"role":"user","model":"not a model","content":"should not leak"}}
+{"type":"message","id":"b","message":{"role":"assistant","timestamp":1796144520000,"model":"../private/model","usage":{"input":5,"output":1}}}
+{"type":"message","id":"c","message":{"role":"assistant","timestamp":1796144520000,"usage":{"totalTokens":42}}}
+"""
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/pi.jsonl", rows)?
+        let r = scan("/pi.jsonl")
+        let o = wrapped.adapters.omp.scan("/pi.jsonl")
+        assert r.summary.events_parsed == 2
+        assert o.summary.events_parsed == r.summary.events_parsed
+        assert r.events[0].harness == "Pi"
+        assert o.events[0].harness == "Oh My Pi"
+        assert r.events[0].input_tokens == 4
+        assert r.events[0].cache_read_tokens == 10
+        assert r.events[0].cache_write_tokens == 20
+        assert r.events[1].timestamp == 1796144520
+        assert r.events[1].model == "unknown"
+        assert r.summary.skipped_lines == 1
+    }
+}

@@ -1,0 +1,68 @@
+namespace wrapped.analytics
+
+@derive(Copy, std.Json)
+pub struct Tokens {
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub total: u64 = 0
+    pub cache_hit_rate: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Breakdown {
+    pub name: str
+    pub tokens: u64 = 0
+    pub turns: u64 = 0
+    pub share: f64 = 0.0
+    pub estimated_cost_usd: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Session {
+    pub session_id: str
+    pub harness: str
+    pub tokens: u64
+    pub turns: u64
+    pub duration_seconds: u64
+}
+
+@derive(std.Json)
+pub struct Day { pub date: str = "", pub tokens: u64 = 0, pub turns: u64 = 0 }
+
+@derive(std.Json)
+pub struct Story {
+    pub archetype_title: str = ""
+    pub archetype_tagline: str = ""
+    pub year_story: str = ""
+    pub fun_roasts: Vec<str> = []
+    pub next_year_tips: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Summary {
+    pub year: i32
+    pub tokens: Tokens = Tokens {}
+    pub sessions: u64 = 0
+    pub turns: u64 = 0
+    pub active_days: u64 = 0
+    pub longest_streak: u64 = 0
+    pub estimated_cost_usd: Option<f64> = .None
+    pub estimated_cache_savings_usd: Option<f64> = .None
+    pub priced_tokens: u64 = 0
+    pub unpriced_tokens: u64 = 0
+    pub harnesses: Vec<Breakdown> = []
+    pub models: Vec<Breakdown> = []
+    pub months: Vec<u64>
+    pub heatmap: Vec<Vec<u64>>
+    pub busiest_day: Day = Day {}
+    pub peak_hour: u64 = 0
+    pub night_owl_score: f64 = 0.0
+    pub early_bird_score: f64 = 0.0
+    pub heaviest_sessions: Vec<Session> = []
+    pub cache_grade: str = "N/A"
+    pub spend_driver: str = ""
+    pub story: Story = Story {}
+    pub scan_summary: Vec<wrapped.ScanSummary> = []
+}

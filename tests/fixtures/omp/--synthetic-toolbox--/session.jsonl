@@ -1,0 +1,4 @@
+{"type":"title","title":"Synthetic example"}
+{"type":"session","id":"omp-demo","version":3,"timestamp":"2026-05-07T22:05:00Z","cwd":"/synthetic/toolbox"}
+{"type":"message","id":"o1","parentId":null,"timestamp":"2026-05-07T22:05:00Z","message":{"role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input":1000,"output":800,"cacheRead":5000,"cacheWrite":500,"totalTokens":7300},"stopReason":"stop"}}
+{"type":"message","id":"o2","parentId":null,"timestamp":"2026-05-07T22:20:00Z","message":{"role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input":1800,"output":950,"cacheRead":6400,"cacheWrite":700,"totalTokens":9850},"stopReason":"stop"}}

@@ -1,0 +1,58 @@
+namespace wrapped.adapters.gemini
+
+priv fn message(c: std.json.Cursor, session: str, project: str, mut records: wrapped.adapters.metered.Records) fails { std.json.Bad } {
+    if wrapped.common.text(c, "type") != "gemini" { return }
+    // Unmetered early revisions often precede a complete message bearing the same ID.
+    let usage = c.field("tokens")?
+    if !(usage.kind()? is .Object) { return }
+    let id = wrapped.adapters.metered.required(c, "id")?
+    let input = wrapped.adapters.metered.number(usage, "input")?
+    let cached = wrapped.adapters.metered.number(usage, "cached")?
+    if cached > input { fail std.json.Bad { at: c.offset(), field: .None, expected: "cache within input", found: .Other } }
+    let output = wrapped.adapters.metered.number(usage, "output")? + wrapped.adapters.metered.number(usage, "thoughts")?
+    let fresh = input - cached + wrapped.adapters.metered.number(usage, "tool")?
+    wrapped.adapters.metered.nonempty(fresh + cached + output)?
+    let event = wrapped.UsageEvent { timestamp: wrapped.adapters.metered.time(c, "timestamp")?, harness: "Gemini CLI", model: wrapped.common.model(wrapped.common.text(c, "model")), input_tokens: fresh, cache_read_tokens: cached, output_tokens: output, session_id: session.clone(), project_id: project.clone() }
+    records.put("${session}:$id", move event)
+}
+
+priv fn messages(raw: std.json.Cursor, session: str, project: str, mut records: wrapped.adapters.metered.Records) fails { std.json.Bad } {
+    let list = raw
+    while list.next_elem()? is .Some(c) {
+        try { message(c, session, project, mut records)? } catch { std.json.Bad { .. } => records.skipped += 1 }
+    }
+}
+
+priv fn ingest(c: std.json.Cursor, mut session: str, mut project: str, mut records: wrapped.adapters.metered.Records) fails { std.json.Bad } {
+    if c.opt_str("sessionId")? is .Some(id) {
+        if !id.is_empty() { session = wrapped.common.alias("session-gemini", id) }
+    }
+    if c.opt_str("projectHash")? is .Some(hash) { project = wrapped.common.alias("project", hash) }
+    if c.opt_field("messages")? is .Some(list) { messages(list, session, project, mut records)? }
+    else if c.opt_field("$$set")? is .Some(update) {
+        if update.opt_field("messages")? is .Some(list) { messages(list, session, project, mut records)? }
+    } else { message(c, session, project, mut records)? }
+}
+
+pub fn scan(root: str) -> wrapped.ScanResult needs { std.sys.Fs } {
+    let records = wrapped.adapters.metered.Records {}
+    for extension in [".json", ".jsonl"] {
+        for path in wrapped.common.files(root, extension) {
+            let name = std.path.file_name(path) ?? ""
+            if !name.starts_with("session-") && path != root { continue }
+            records.scanned += 1
+            let session = wrapped.common.alias("session-gemini", path)
+            let project = wrapped.common.alias("project", std.path.parent(path) ?? "")
+            if extension == ".json" {
+                let .Some(source) = wrapped.adapters.metered.file_text(path) else { records.skipped += 1; continue }
+                try { ingest(wrapped.adapters.metered.document(source)?, mut session, mut project, mut records)? } catch { std.json.Bad { .. } => records.skipped += 1 }
+            } else {
+                let bad = wrapped.adapters.ledger.visit(path) { row, _index =>
+                    (try ingest(row, mut session, mut project, mut records)).is_ok()
+                }
+                records.skipped += bad
+            }
+        }
+    }
+    wrapped.adapters.metered.Records.finish(move records, "Gemini CLI")
+}

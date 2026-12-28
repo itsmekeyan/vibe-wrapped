@@ -1,0 +1,27 @@
+namespace wrapped
+
+/// A locally normalized usage record. Tokens in each bucket are disjoint.
+pub struct UsageEvent {
+    pub timestamp: i64
+    pub harness: str
+    pub model: str = "unknown"
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_read_tokens: u64 = 0
+    pub cache_write_tokens: u64 = 0
+    pub session_id: str = ""
+    pub project_id: str = ""
+}
+
+@derive(std.Json)
+pub struct ScanSummary {
+    pub harness: str
+    pub files_scanned: u64 = 0
+    pub events_parsed: u64 = 0
+    pub skipped_lines: u64 = 0
+}
+
+pub struct ScanResult {
+    pub events: Vec<UsageEvent> = []
+    pub summary: ScanSummary
+}

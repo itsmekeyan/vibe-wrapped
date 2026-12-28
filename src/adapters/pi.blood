@@ -1,0 +1,46 @@
+namespace wrapped.adapters.pi
+
+pub fn scan(root: str) -> wrapped.ScanResult needs { std.sys.Fs } {
+    scan_sessions(root, "Pi")
+}
+
+/// Pi and its Oh My Pi fork share a versioned JSONL envelope. A separate entrypoint
+/// gives each harness its own discovery root and label without reading either tree twice.
+pub fn scan_sessions(root: str, harness: str) -> wrapped.ScanResult needs { std.sys.Fs } {
+    let result = wrapped.ScanResult { summary: wrapped.ScanSummary { harness: harness.clone() } }
+    let seen: Map<str, u64> = Map.new()
+    for path in wrapped.common.files(root, ".jsonl") {
+        result.summary.files_scanned += 1
+        let sid = path.clone()
+        let project = std.path.parent(path) ?? ""
+        let bad = wrapped.adapters.ledger.visit(path) { row, index =>
+            let tag = wrapped.common.text(row, "type")
+            if tag == "session" {
+                sid = wrapped.adapters.ledger.choose(wrapped.common.text(row, "id"), path)
+                project = wrapped.adapters.ledger.choose(wrapped.common.text(row, "cwd"), project)
+                true
+            } else if tag == "message" { accept(row, sid, project, harness, index, mut result, mut seen) }
+            else { true }
+        }
+        result.summary.skipped_lines += bad
+    }
+    result.summary.events_parsed = result.events.len()
+    move result
+}
+
+priv fn accept(row: std.json.Cursor, sid: str, project: str, harness: str, index: u64, mut result: wrapped.ScanResult, mut seen: Map<str, u64>) -> bool {
+    let .Ok(msg) = try row.field("message") else { return false }
+    if wrapped.common.text(msg, "role") != "assistant" { return true }
+    let .Ok(usage) = try msg.field("usage") else { return false }
+    let .Some(c) = wrapped.adapters.ledger.counts(usage, fresh: "input", generated: "output", read: "cacheRead", write: "cacheWrite") else { return false }
+    if !c.any() { return true }
+    let t = wrapped.common.timestamp(wrapped.common.text(row, "timestamp"))
+    let secondary = wrapped.common.count(msg, "timestamp")
+    let time = if t is .Some(v) { v } else if secondary > 0 { wrapped.common.timestamp("$secondary") ?? -1 } else { -1 }
+    if time < 0 { return false }
+    let id = wrapped.common.text(row, "id")
+    let model = wrapped.common.text(msg, "model")
+    let key = if id.is_empty() { "$sid:$index" } else { "$id:$time:$model" }
+    wrapped.adapters.ledger.put(mut result, mut seen, key, wrapped.adapters.ledger.event(time, c, harness: harness.clone(), model: model.clone(), sid: sid.clone(), project: project.clone()))
+    true
+}

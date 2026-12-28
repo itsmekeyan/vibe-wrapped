@@ -1,0 +1,40 @@
+namespace wrapped.common
+
+test "timestamps handle offsets and milliseconds without interpreting invalid dates" {
+    assert timestamp("2026-01-01T00:00:00Z") == .Some(1767225600i64)
+    assert timestamp("2026-01-01T05:30:00+05:30") == .Some(1767225600i64)
+    assert timestamp("1767225600999") == .Some(1767225600i64)
+    assert timestamp("not-a-date").is_none()
+}
+
+test "log selection skips unrelated extensions and handles missing roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("sessions/project")?
+        std.sys.write_text("sessions/project/turn.jsonl", "{}")?
+        std.sys.write_text("sessions/key.txt", "ignored")?
+        assert files("sessions", ".jsonl") == ["sessions/project/turn.jsonl"]
+        assert files("sessions/project/turn.jsonl", ".jsonl").len() == 1
+        assert files("missing", ".jsonl").is_empty()
+        assert read_log("sessions/project/turn.jsonl")? == "{}"
+    }
+}
+
+test "identifier filtering and aliases keep local labels private" {
+    assert alias("session", "/some/private/path") == alias("session", "/some/private/path")
+    assert !(alias("project", "/home/alice/repo").contains("alice"))
+    assert model("openai/gpt-5") == "gpt-5"
+    assert model("/home/me/gpt-5") == "unknown"
+    assert model("my-company-secret") == "unknown"
+    assert model("gpt-SECRET-REPO") == "unknown"
+    assert model("claude-fable-5-2") == "claude-fable-5-2"
+    assert model("google/gemini-4-neon") == "gemini-4-neon"
+    assert model("claude-sonnet-4-5-20250929") == "claude-sonnet-4-5"
+}
+
+test "JSON accessors default malformed or missing fields" {
+    let c = std.json.Cursor.new(r#"{"model":"gpt-5","tokens":99}"#)
+    assert text(c, "model") == "gpt-5"
+    assert count(c, "tokens") == 99
+    assert text(c, "tokens") == ""
+    assert count(c, "absent") == 0
+}

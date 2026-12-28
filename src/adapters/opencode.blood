@@ -1,0 +1,68 @@
+namespace wrapped.adapters.opencode
+
+// Both storage generations can coexist during migration. Same session/message IDs coalesce.
+priv fn ingest(c: std.json.Cursor, mut records: wrapped.adapters.metered.Records) fails { std.json.Bad } {
+    let role = wrapped.common.text(c, "role")
+    let kind = wrapped.common.text(c, "type")
+    if role.is_empty() && kind.is_empty() { fail std.json.Bad { at: c.offset(), field: .None, expected: "message type", found: .Other } }
+    if role != "assistant" && kind != "assistant" { return }
+    let sid = wrapped.adapters.metered.required(c, "sessionID")?
+    let id = wrapped.adapters.metered.required(c, "id")?
+    let usage = c.field("tokens")?
+    let input = wrapped.adapters.metered.number(usage, "input")?
+    let output = wrapped.adapters.metered.number(usage, "output")? + wrapped.adapters.metered.number(usage, "reasoning")?
+    let read: u64 = 0
+    let write: u64 = 0
+    if usage.opt_field("cache")? is .Some(cache) {
+        read = wrapped.adapters.metered.number(cache, "read")?
+        write = wrapped.adapters.metered.number(cache, "write")?
+    }
+    wrapped.adapters.metered.nonempty(input + output + read + write)?
+    let model = wrapped.common.text(c, "modelID")
+    if model.is_empty() && c.opt_field("model")? is .Some(ref) { model = wrapped.common.text(ref, "id") }
+    let project = wrapped.common.text(c, "projectID")
+    let alias = wrapped.common.alias("session-opencode", sid)
+    let event = wrapped.UsageEvent { timestamp: wrapped.adapters.metered.time(c.field("time")?, "created")?, harness: "OpenCode", model: wrapped.common.model(model), input_tokens: input, output_tokens: output, cache_read_tokens: read, cache_write_tokens: write, session_id: alias.clone(), project_id: if project.is_empty() { "unknown" } else { wrapped.common.alias("project", project) } }
+    records.put("${alias}:$id", move event)
+}
+
+priv fn parse(source: str, mut records: wrapped.adapters.metered.Records) {
+    try { ingest(wrapped.adapters.metered.document(source)?, mut records)? } catch { std.json.Bad { .. } => records.skipped += 1 }
+}
+
+priv fn database(path: str, mut records: wrapped.adapters.metered.Records) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tables: Vec<str> = ["message", "session_message"]
+    let queries: Vec<str> = []
+    // JSON projection deliberately omits message contents and native provider metadata.
+    for table in tables {
+        let predicate = if table == "message" { r"json_extract(data,'$.role')='assistant'" } else { "type='assistant'" }
+        let sql = "SELECT CASE WHEN NOT json_valid(data) THEN '{}' ELSE json_object('role','assistant','id',id,'sessionID',session_id,'projectID',json_extract(data,'$$.projectID'),'modelID',coalesce(json_extract(data,'$$.modelID'),json_extract(data,'$$.model.id')),'tokens',json_object('input',coalesce(json_extract(data,'$$.tokens.input'),0),'output',coalesce(json_extract(data,'$$.tokens.output'),0),'reasoning',coalesce(json_extract(data,'$$.tokens.reasoning'),0),'cache',json_object('read',coalesce(json_extract(data,'$$.tokens.cache.read'),0),'write',coalesce(json_extract(data,'$$.tokens.cache.write'),0))),'time',json_object('created',coalesce(json_extract(data,'$$.time.created'),time_created))) END FROM $table WHERE CASE WHEN json_valid(data) THEN $predicate ELSE 1 END"
+        queries.push(move sql)
+    }
+    let .Some(source) = wrapped.adapters.sqlite_reader.rows(path, tables, queries) else { records.skipped += 1; return }
+    let bytes: [u8] = source
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let start = pos
+        let end = std.bytes.next_line(bytes, mut pos)
+        if end > start { parse(source[start..end].clone(), mut records) }
+    }
+}
+
+pub fn scan(root: str) -> wrapped.ScanResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let records = wrapped.adapters.metered.Records {}
+    for path in wrapped.common.files(root, ".json") {
+        let name = std.path.file_name(path) ?? ""
+        if path != root && !path.contains("/message/") && !name.starts_with("msg_") { continue }
+        records.scanned += 1
+        let .Some(source) = wrapped.adapters.metered.file_text(path) else { records.skipped += 1; continue }
+        parse(source, mut records)
+    }
+    for path in wrapped.common.files(root, ".db") {
+        let name = std.path.file_name(path) ?? ""
+        if path != root && !(name == "opencode.db" || (name.starts_with("opencode-") && name.ends_with(".db"))) { continue }
+        records.scanned += 1
+        database(path, mut records)
+    }
+    wrapped.adapters.metered.Records.finish(move records, "OpenCode")
+}

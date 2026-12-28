@@ -1,0 +1,33 @@
+namespace wrapped.adapters.claude
+
+/// Claude Code stores multiple content blocks for the same assistant response on separate
+/// lines. The nested provider message ID identifies a call; the envelope UUID does not.
+pub fn scan(root: str) -> wrapped.ScanResult needs { std.sys.Fs } {
+    let result = wrapped.ScanResult { summary: wrapped.ScanSummary { harness: "Claude Code" } }
+    let seen: Map<str, u64> = Map.new()
+    for path in wrapped.common.files(root, ".jsonl") {
+        result.summary.files_scanned += 1
+        let bad = wrapped.adapters.ledger.visit(path) { row, index =>
+            if wrapped.common.text(row, "type") != "assistant" { true }
+            else { accept(row, path, index, mut result, mut seen) }
+        }
+        result.summary.skipped_lines += bad
+    }
+    result.summary.events_parsed = result.events.len()
+    move result
+}
+
+priv fn accept(row: std.json.Cursor, path: str, index: u64, mut result: wrapped.ScanResult, mut seen: Map<str, u64>) -> bool {
+    let .Ok(msg) = try row.field("message") else { return false }
+    let .Ok(usage) = try msg.field("usage") else { return false }
+    let .Some(c) = wrapped.adapters.ledger.counts(usage, fresh: "input_tokens", generated: "output_tokens", read: "cache_read_input_tokens", write: "cache_creation_input_tokens") else { return false }
+    if !c.any() { return true }
+    let .Some(t) = wrapped.common.timestamp(wrapped.common.text(row, "timestamp")) else { return false }
+    let sid = wrapped.adapters.ledger.choose(wrapped.common.text(row, "sessionId"), path)
+    let project = wrapped.adapters.ledger.choose(wrapped.common.text(row, "cwd"), std.path.parent(path) ?? "")
+    let id = wrapped.common.text(msg, "id")
+    let uuid = wrapped.common.text(row, "uuid")
+    let key = if !id.is_empty() { "msg:$id" } else if !uuid.is_empty() { "uuid:$uuid" } else { "$path:$index" }
+    wrapped.adapters.ledger.put(mut result, mut seen, key, wrapped.adapters.ledger.event(t, c, harness: "Claude Code", model: wrapped.common.text(msg, "model"), sid: sid.clone(), project: project.clone()))
+    true
+}

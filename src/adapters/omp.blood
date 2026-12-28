@@ -1,0 +1,7 @@
+namespace wrapped.adapters.omp
+
+/// Current OMP has its own ~/.omp/agent/sessions directory and may prepend a title
+/// before the ordinary Pi session header. Older installations can override the root.
+pub fn scan(root: str) -> wrapped.ScanResult needs { std.sys.Fs } {
+    wrapped.adapters.pi.scan_sessions(root, "Oh My Pi")
+}

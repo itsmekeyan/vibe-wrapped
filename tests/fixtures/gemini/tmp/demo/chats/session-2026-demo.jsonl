@@ -1,0 +1,5 @@
+{"sessionId":"demo-gemini","projectHash":"demo-project","startTime":"2026-01-19T10:15:00Z"}
+{"id":"u1","timestamp":"2026-01-19T10:15:00Z","type":"user","content":[{"text":"Synthetic fixture only."}]}
+{"id":"m1","timestamp":"2026-01-19T10:15:10Z","type":"gemini","model":"gemini-2.5-pro","tokens":{"input":180,"output":55,"cached":60,"thoughts":5,"tool":0,"total":240}}
+{"id":"m1","timestamp":"2026-01-19T10:15:10Z","type":"gemini","model":"gemini-2.5-pro","tokens":{"input":200,"output":55,"cached":60,"thoughts":5,"tool":0,"total":260}}
+{"id":"m2","timestamp":"2026-01-20T13:05:00Z","type":"gemini","model":"gemini-2.5-flash","tokens":{"input":85,"output":15,"cached":30,"thoughts":3,"tool":4,"total":107}}

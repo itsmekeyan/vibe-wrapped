@@ -1,0 +1,122 @@
+namespace wrapped.adapters.ledger
+
+/// A log is traversed once in bounded chunks. An oversized or corrupt line costs one
+/// skipped record, not the rest of the file. Never open links or non-regular files.
+pub fn visit(path: str, on_row: (std.json.Cursor, u64) -> bool) -> u64 needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let .Ok(fd) = move opened else { return 1 }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = try std.sys.Fs.stat_fd(fd)
+    let .Ok(stat) = info else { return 1 }
+    if !(stat.kind is .File) { return 1 }
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let pending = std.bytes.Bytes.new()
+    let discard = false
+    let skipped = 0u64
+    let line_no = 1u64
+    while true {
+        chunk.clear()
+        let n = try std.sys.Fs.read_some(fd, mut chunk)
+        let .Ok(got) = n else { return skipped + 1 }
+        if got == 0 { break }
+        let data = chunk.view_of()
+        let pos = 0u64
+        while pos < data.len() {
+            let end = std.bytes.find_byte(data, pos, data.len(), '\n')
+            if !discard {
+                if end - pos > 16777216 - pending.len() {
+                    discard = true
+                    pending.clear()
+                } else {
+                    pending.push_bytes(data[pos..end])
+                }
+            }
+            if end == data.len() { break }
+            if discard || !dispatch(pending.view_of(), line_no, on_row) { skipped += 1 }
+            discard = false
+            pending.clear()
+            line_no += 1
+            pos = end + 1
+        }
+    }
+    if discard || (!pending.is_empty() && !dispatch(pending.view_of(), line_no, on_row)) { skipped += 1 }
+    skipped
+}
+
+priv fn dispatch(data: [u8], line_no: u64, on_row: (std.json.Cursor, u64) -> bool) -> bool {
+    if data.len() == 0 { return true }
+    let row = std.json.Cursor.new(data)
+    if row.at_end() { return true }
+    let copy = row
+    if !(try copy.skip_value()).is_ok() || !copy.at_end() { return false }
+    if !((try row.kind()) is .Ok(.Object)) { return false }
+    on_row(row, line_no)
+}
+
+@derive(Copy, Eq)
+pub struct Counts {
+    pub fresh: u64 = 0
+    pub generated: u64 = 0
+    pub read: u64 = 0
+    pub write: u64 = 0
+}
+
+pub fn Counts.any(c: Counts) -> bool {
+    c.fresh != 0 || c.generated != 0 || c.read != 0 || c.write != 0
+}
+
+/// Unrecognized, negative, or absurd counters are not valid provider measurements.
+pub struct Fields { pub fresh: str, pub generated: str, pub read: str, pub write: str }
+
+pub fn counts(c: std.json.Cursor, keys: Fields) -> Option<Counts> {
+    let observed = false
+    let vals: Vec<u64> = []
+    for key in [keys.fresh.clone(), keys.generated.clone(), keys.read.clone(), keys.write.clone()] {
+        let item = c.get_field(key) ?? .None
+        if item is .Some(field) {
+            let parsed = try field.as_u64()
+            let .Ok(n) = parsed else { return .None }
+            if n > 1000000000000 { return .None }
+            observed = true
+            vals.push(n)
+        } else { vals.push(0) }
+    }
+    if !observed { return .None }
+    .Some(Counts { fresh: vals[0], generated: vals[1], read: vals[2], write: vals[3] })
+}
+
+pub struct Origin { pub harness: str, pub model: str, pub sid: str, pub project: str }
+
+pub fn event(t: i64, c: Counts, origin: Origin) -> wrapped.UsageEvent {
+    wrapped.UsageEvent {
+        timestamp: t
+        harness: origin.harness.clone()
+        model: wrapped.common.model(origin.model)
+        input_tokens: c.fresh
+        output_tokens: c.generated
+        cache_read_tokens: c.read
+        cache_write_tokens: c.write
+        session_id: wrapped.common.alias("session", origin.sid)
+        project_id: wrapped.common.alias("project", origin.project)
+    }
+}
+
+pub fn choose(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+pub fn put(mut result: wrapped.ScanResult, mut seen: Map<str, u64>, key: str, move event: wrapped.UsageEvent) {
+    if seen.lookup(key) is .Some(i) {
+        // A copied archive can sort after the live file. Prefer the later revision;
+        // at equal second resolution prefer the richer snapshot, not directory order.
+        let prior = result.events[i]
+        if event.timestamp < prior.timestamp { return }
+        if event.timestamp == prior.timestamp {
+            let previous_tokens = prior.input_tokens + prior.output_tokens + prior.cache_read_tokens + prior.cache_write_tokens
+            let current_tokens = event.input_tokens + event.output_tokens + event.cache_read_tokens + event.cache_write_tokens
+            if current_tokens <= previous_tokens { return }
+        }
+        result.events[i] = move event
+    } else {
+        seen.insert(key.clone(), result.events.len())
+        result.events.push(move event)
+    }
+}

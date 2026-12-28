@@ -1,0 +1,47 @@
+namespace wrapped.cli
+
+/// Outputs never belong in a source tree. Resolve ancestors even if the leaf does
+/// not exist yet, and compare inode identities on case-insensitive filesystems.
+priv fn readable_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let info = try std.sys.Fs.lstat(path)
+    if info is .Ok(s) { return s.file_id() }
+    .None
+}
+
+priv fn below(path: str, base: str) -> bool needs { std.sys.Fs } {
+    if base.is_empty() { return false }
+    let canonical = std.sys.Fs.resolve(base) ?? std.path.normalize(base)
+    if canonical == "/" || path == canonical || path.starts_with("$canonical/") { return true }
+    let .Some(root_id) = readable_id(canonical) else { return false }
+    let cursor = path.clone()
+    while true {
+        if readable_id(cursor) is .Some(id) && id == root_id { return true }
+        let parent = std.path.parent(cursor) ?? ""
+        if parent == cursor || parent.is_empty() { break }
+        cursor = move parent
+    }
+    false
+}
+
+pub fn protect_outputs(opts: Options) needs { std.sys.Fs, std.sys.Env } fails { Invalid, std.sys.IoError } {
+    let sources = editor_roots(opts)
+    if !opts.root.is_empty() { sources.push(opts.root.clone()) }
+    for name in harnesses() {
+        if name != "cursor_grok" { sources.push(root(opts, name)) }
+    }
+    let html_path = std.sys.Fs.resolve(opts.out)?
+    let outputs: Vec<str> = [html_path.clone()]
+    if !opts.json_file.is_empty() {
+        let json_path = std.sys.Fs.resolve(opts.json_file)?
+        if json_path == html_path { fail Invalid { reason: "HTML and JSON need distinct output files." } }
+        if readable_id(html_path) is .Some(a) && readable_id(json_path) is .Some(b) && a == b {
+            fail Invalid { reason: "HTML and JSON outputs must not point to the same file." }
+        }
+        outputs.push(move json_path)
+    }
+    for path in outputs {
+        for source in sources {
+            if below(path, source) { fail Invalid { reason: "Choose an output outside the input session directories. Source logs are never replaced." } }
+        }
+    }
+}

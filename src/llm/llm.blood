@@ -1,0 +1,122 @@
+namespace wrapped.llm
+
+@derive(std.Json)
+priv struct Mix {
+    name: str
+    tokens: u64
+    turns: u64
+    share: f64
+}
+
+@derive(std.Json)
+priv struct Facts {
+    year: i32
+    tokens: wrapped.analytics.Tokens
+    sessions: u64
+    turns: u64
+    active_days: u64
+    longest_streak: u64
+    peak_hour_utc: u64
+    night_owl_score: f64
+    early_bird_score: f64
+    harnesses: Vec<Mix>
+    models: Vec<Mix>
+}
+
+priv fn safe_harness(name: str) -> str {
+    let lower = name.lower()
+    if lower == "claude code" || lower == "claude" || lower == "claude-code" { return "Claude Code" }
+    if lower == "codex" || lower == "codex cli" || lower == "openai codex cli" { return "Codex" }
+    if lower == "opencode" { return "OpenCode" }
+    if lower == "pi" { return "Pi" }
+    if lower == "omp" || lower == "oh my pi" || lower == "oh-my-pi" { return "Oh My Pi" }
+    if lower == "gemini" || lower == "gemini cli" { return "Gemini CLI" }
+    if lower == "cursor" || lower == "cursor / grok build" || lower == "cursor/grok build" { return "Cursor" }
+    if lower == "grok" || lower == "grok build" || lower == "grok-build" { return "Grok Build" }
+    "Other"
+}
+
+/// A purpose-built projection, never the exported Summary, since it can contain local aliases,
+/// arbitrary model identifiers, session data, prior generated text, and private cost estimates.
+pub fn anonymized_facts(summary: wrapped.analytics.Summary) -> str {
+    let harnesses: Vec<Mix> = []
+    let models: Vec<Mix> = []
+    for row in summary.harnesses {
+        if harnesses.len() >= 12 { break }
+        harnesses.push(Mix { name: safe_harness(row.name), tokens: row.tokens, turns: row.turns, share: row.share })
+    }
+    for row in summary.models {
+        if models.len() >= 12 { break }
+        models.push(Mix { name: wrapped.common.model(row.name), tokens: row.tokens, turns: row.turns, share: row.share })
+    }
+    std.json.encode(Facts {
+        year: summary.year, tokens: summary.tokens, sessions: summary.sessions,
+        turns: summary.turns, active_days: summary.active_days, longest_streak: summary.longest_streak,
+        peak_hour_utc: summary.peak_hour, night_owl_score: summary.night_owl_score,
+        early_bird_score: summary.early_bird_score, harnesses, models
+    })
+}
+
+priv fn prompt(summary: wrapped.analytics.Summary) -> str {
+    let facts = anonymized_facts(summary)
+    "Write a playful developer year-in-review using only these anonymous aggregates. Do not use tools, files, memory, network, or personal information. Never infer actual financial spending, identities, or personal traits. Return a single JSON object only (no Markdown), with exactly these keys: archetype_title (short string), archetype_tagline (one line), year_story (3-4 short sentences), fun_roasts (exactly 3 short witty strings grounded in the given numbers), next_year_tips (exactly 3 concrete generic workflow tips). No URLs, code, HTML, or private details. Facts JSON:\n$facts"
+}
+
+priv fn clean_text(value: str, max: u64) -> bool {
+    if value.trim().is_empty() || value.len() > max { return false }
+    if value.contains("<") || value.contains(">") || value.contains("/") || value.contains("\\") || value.contains("@") { return false }
+    for c in value.chars() {
+        if c < 32 || c == 127 || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return false }
+    }
+    true
+}
+
+/// Reject non-JSON, trailing text, unknown/missing/duplicate keys, invalid field types and sizes.
+pub fn parse_story(output: str) -> Option<wrapped.analytics.Story> {
+    if output.len() > 16384 { return .None }
+    let value = std.json.Value.parse(output) ?? std.json.Value.Null
+    if !value.is_object() || value.len() != 5 { return .None }
+    for key in ["archetype_title", "archetype_tagline", "year_story", "fun_roasts", "next_year_tips"] {
+        if value.get_view(key).is_none() { return .None }
+    }
+    let decoded = try std.json.decode<wrapped.analytics.Story>(output)
+    let .Ok(story) = decoded else { return .None }
+    if !clean_text(story.archetype_title, 80) || !clean_text(story.archetype_tagline, 200) || !clean_text(story.year_story, 1000) { return .None }
+    if story.fun_roasts.len() != 3 || story.next_year_tips.len() != 3 { return .None }
+    for line in story.fun_roasts { if !clean_text(line, 300) { return .None } }
+    for line in story.next_year_tips { if !clean_text(line, 300) { return .None } }
+    .Some(move story)
+}
+
+priv fn command(provider: str, cwd: str, text: str) -> std.sys.Command {
+    let cmd = std.sys.command(provider)
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = 90000000000
+    if provider == "claude" {
+        cmd.args = ["--bare", "--tools", "", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#, "--no-session-persistence", "--max-turns", "1", "--output-format", "text", "-p", text.clone()]
+    } else {
+        cmd.args = ["exec", "--ephemeral", "--sandbox", "read-only", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
+            "-c", "features.shell_tool=false", "-c", "features.view_image=false", "-c", "features.memories=false", "-c", "features.multi_agent=false",
+            "-c", r#"web_search="disabled""#, "-c", "mcp_servers={}", "-c", "project_doc_max_bytes=0",
+            "--color", "never", text.clone()]
+    }
+    move cmd
+}
+
+priv fn run(provider: str, summary: wrapped.analytics.Summary) -> Option<wrapped.analytics.Story>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let scratch = std.r#test.TempDir.with_prefix("agent-wrapped-llm")?
+    defer std.r#test.TempDir.close_quiet(move scratch)
+    let text = prompt(summary)
+    let cmd = command(provider, scratch.path(), text)
+    let result = std.sys.Process.run(cmd)?
+    parse_story(result.stdout)
+}
+
+/// Only call after explicit user consent; any failure returns None for stats-only copy.
+pub fn enrich(provider: str, summary: wrapped.analytics.Summary) -> Option<wrapped.analytics.Story>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if (provider != "claude" && provider != "codex") || summary.turns == 0 { return .None }
+    run(provider, summary) ?? .None
+}

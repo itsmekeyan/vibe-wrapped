@@ -1,0 +1,90 @@
+namespace wrapped.cli
+
+pub struct Options {
+    pub year: i32
+    pub root: str = ""
+    pub out: str = ""
+    pub json: bool = false
+    pub json_file: str = ""
+    pub no_llm: bool = false
+    pub open: bool = false
+    pub force: bool = false
+    pub help: bool = false
+    pub version: bool = false
+    pub paths: Map<str, str> = Map.new()
+}
+
+@derive(Show)
+pub struct Invalid { pub reason: str }
+
+pub fn harnesses() -> Vec<str> {
+    ["claude", "codex", "opencode", "pi", "omp", "cursor_grok", "gemini"]
+}
+
+priv fn next_value(args: [str], mut i: u64) -> str fails { Invalid } {
+    i += 1
+    if i >= args.len || args[i].is_empty() || args[i].starts_with("--") {
+        fail Invalid { reason: "Missing option value. Try --help." }
+    }
+    args[i].clone()
+}
+
+pub fn parse(args: [str], default_year: i32) -> Options fails { Invalid } {
+    let opts = Options { year: default_year }
+    let i: u64 = 0
+    while i < args.len {
+        let flag = args[i]
+        if flag == "--year" {
+            let value = next_value(args, mut i)?
+            let n = std.num.parse_u64(value) ?? 0
+            if n < 1970 || n > 9999 { fail Invalid { reason: "--year expects a four-digit year from 1970 to 9999." } }
+            opts.year = n.to_i32()
+        } else if flag == "--out" { opts.out = next_value(args, mut i)? }
+        else if flag == "--root" { opts.root = next_value(args, mut i)? }
+        else if flag == "--no-llm" { opts.no_llm = true }
+        else if flag == "--open" { opts.open = true }
+        else if flag == "--force" { opts.force = true }
+        else if flag == "--help" || flag == "-h" { opts.help = true }
+        else if flag == "--version" || flag == "-V" { opts.version = true }
+        else if flag == "--json" {
+            opts.json = true
+            if i + 1 < args.len && !args[i + 1].starts_with("-") {
+                opts.json_file = next_value(args, mut i)?
+            }
+        } else if flag == "--path" {
+            let pair = next_value(args, mut i)?
+            let at = pair.find("=") ?? pair.len()
+            if at == 0 || at + 1 >= pair.len() { fail Invalid { reason: "--path expects HARNESS=PATH." } }
+            let key = pair[..at].clone().replace("-", "_")
+            if !(harnesses().contains(key) || key == "cursor" || key == "grok") { fail Invalid { reason: "Unknown harness in --path. Try --help." } }
+            if opts.paths.contains(key) { fail Invalid { reason: "Only one --path per harness is supported." } }
+            opts.paths.insert(move key, pair[at + 1..].clone())
+        } else { fail Invalid { reason: "Unknown argument. Try agent-wrapped --help." } }
+        i += 1
+    }
+    if opts.out.is_empty() { opts.out = "agent-wrapped-${opts.year}.html" }
+    if !(opts.out.ends_with(".html") || opts.out.ends_with(".htm")) { fail Invalid { reason: "--out must name an .html or .htm file." } }
+    if !opts.json_file.is_empty() && !opts.json_file.ends_with(".json") { fail Invalid { reason: "--json FILE must name a .json file." } }
+    move opts
+}
+
+pub fn usage() -> str {
+    r#"Vibe Wrapped · local coding-agent year in review
+Usage: agent-wrapped [options]
+
+  --year YYYY        Calendar year in UTC (default: this year).
+  --out FILE.html    Self-contained offline report (default: agent-wrapped-YYYY.html).
+  --json [FILE.json] Also write an aggregate summary to stdout or a file.
+  --no-llm           Generate the deterministic story without offering a provider.
+  --open             Open the generated local HTML in the system browser.
+  --root DIR         Only scan harness subdirectories under DIR (e.g. tests/fixtures).
+  --path NAME=DIR    Override one harness root. Can repeat for different names.
+  --force            Replace existing output files (never required for new files).
+  --help, --version
+
+Harness names: claude, codex, opencode, pi, omp, cursor_grok, gemini. Use cursor or grok for an individual override.
+AGENT_WRAPPED_<NAME>_PATH can override discovery unless --root is set.
+AI narration is optional. Noninteractive runs never contact a provider.
+Example: agent-wrapped --root tests/fixtures --year 2026 --no-llm --open
+"#
+}

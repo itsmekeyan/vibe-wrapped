@@ -1,0 +1,20 @@
+namespace wrapped.pricing
+
+test "exact model IDs only, including recognized provider and dated snapshots" {
+    assert (rate("anthropic/claude-sonnet-4-5-20250929", 170) ?? p(0.0,0.0,0.0,0.0)).input == 3.0
+    assert (rate("gpt-4.1-2025-04-14", 170) ?? p(0.0,0.0,0.0,0.0)).input == 2.0
+    assert canonical("openai/gpt-4.1-2025-04-14") == .Some("gpt-4.1")
+    assert canonical("gpt-4.1-nano").is_none()
+    assert rate("gpt-4.1-nano", 100).is_none()
+    assert rate("unknown/claude-opus-4", 100).is_none()
+    assert rate("fake-20260101", 100).is_none()
+    assert rate("gpt-6.3-astra-2060xxxx", 100).is_none()
+}
+
+test "long context boundary applies to the whole request" {
+    let s = rate("gpt-6.3-astra", 272000) ?? p(0.0,0.0,0.0,0.0)
+    let l = rate("gpt-6.3-astra", 272001) ?? p(0.0,0.0,0.0,0.0)
+    assert s.input == 8.0 && s.output == 40.0 && s.read == 0.4 && s.write == 10.0
+    assert l.input == 16.0 && l.output == 60.0 && l.read == 0.8 && l.write == 20.0
+    assert (rate("grok-4.7", 200000) ?? s).input == 4.0
+}
