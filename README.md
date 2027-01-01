@@ -45,7 +45,7 @@ Optional: place that binary in a directory on your PATH. Python 3 with its stand
 ## Your Wrapped
 
 ```sh
-./agent-wrapped --no-llm --open
+./agent-wrapped --year 2026 --no-llm --open
 ./agent-wrapped --year 2026 --out my-2026.html --json my-2026.json --no-llm
 ```
 
